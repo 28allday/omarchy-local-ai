@@ -230,6 +230,9 @@ check("display-only AMD iGPUs (< 8 CUs) are excluded while APUs and discrete car
 # AMD APU unified detection across BIOS UMA carve-out sizes (4 GiB, 64 GiB, 96 GiB) vs discrete GPUs.
 uma_kfd = Path(os.environ["HOME"]) / "amd-uma-kfd"
 uma_drm = Path(os.environ["HOME"]) / "amd-uma-drm"
+# CPU-only KFD Node 0 (always present on real Linux systems) must be skipped and never leak onto dGPUs.
+(uma_kfd / "0").mkdir(parents=True)
+(uma_kfd / "0" / "properties").write_text("cpu_cores_count 32\ngfx_target_version 0\ndrm_render_minor 0\n")
 uma_cases = (
     (110501, 128, 80, 2, 0, 4.0, 176.57),    # Framework Desktop Gorgon Halo: 4.0 GiB BIOS UMA + 176.57 GiB GTT
     (110501, 129, 80, 2, 0, 64.0, 54.0),     # Strix/Gorgon Halo with 64 GiB BIOS UMA
@@ -262,21 +265,28 @@ check("AMD APUs with >= 4 GiB BIOS UMA (4/64/96 GiB) are unified while discrete 
 check("Gorgon Halo 4.0 GiB UMA + 176.57 GiB GTT reports unified=True and 180.57 GiB memory",
       uma_amd[0]["unified"] and uma_amd[0]["vram_gib"] == 4.0 and uma_amd[0]["gtt_gib"] == 176.57 and uma_amd[0]["memory_gib"] == 180.57,
       str(uma_amd[0]))
+check("discrete AMD GPUs size memory_gib and max_memory_gib by VRAM only, not PCIe GTT",
+      uma_amd[3]["memory_gib"] == 24.0 and a.gpu_memory_ceiling_gib(uma_amd[3], 128.0) == 24.0
+      and uma_amd[4]["memory_gib"] == 16.0 and a.gpu_memory_ceiling_gib(uma_amd[4], 128.0) == 16.0,
+      str((uma_amd[3], uma_amd[4])))
 
 # DRM_IOCTL_AMDGPU_INFO (AMDGPU_IDS_FLAGS_FUSION) authoritatively distinguishes future APUs from dGPUs.
-import ctypes as _ctypes, struct as _struct
+import ctypes as _ctypes, errno as _errno, struct as _struct
 ioctl_kfd = Path(os.environ["HOME"]) / "amd-ioctl-kfd"
 ioctl_drm = Path(os.environ["HOME"]) / "amd-ioctl-drm"
-for idx, (ver, minor, vram_gb, gtt_gb) in enumerate((
-    (120500, 128, 16.0, 64.0),  # Future unlisted APU with 16 GiB UMA -> FUSION=1 -> unified=True
-    (110000, 129, 2.0, 32.0),   # Small-VRAM dGPU -> FUSION=0 -> unified=False
+for idx, (ver, minor, cpu_cores, vram_gb, gtt_gb, vendor_id) in enumerate((
+    (120500, 128, 0, 16.0, 64.0, "0x1002"),  # Future unlisted APU with 16 GiB UMA -> FUSION=1 -> unified=True
+    (110000, 129, 0, 2.0, 32.0, "0x1002"),   # Small-VRAM dGPU -> FUSION=0 -> unified=False
 )):
   node = ioctl_kfd / str(idx + 1)
   node.mkdir(parents=True)
-  (node / "properties").write_text(f"gfx_target_version {ver}\ndrm_render_minor {minor}\nsimd_count 64\nsimd_per_cu 2\n")
+  (node / "properties").write_text(
+      f"cpu_cores_count {cpu_cores}\ngfx_target_version {ver}\ndrm_render_minor {minor}\nsimd_count 64\nsimd_per_cu 2\n"
+  )
   dev = ioctl_drm / f"renderD{minor}" / "device"
   dev.mkdir(parents=True)
-  (dev / "vendor").write_text("0x1002\n")
+  if vendor_id is not None:
+    (dev / "vendor").write_text(f"{vendor_id}\n")
   (dev / "mem_info_vram_total").write_text(f"{int(vram_gb * 2**30)}\n")
   (dev / "mem_info_gtt_total").write_text(f"{int(gtt_gb * 2**30)}\n")
 fake_fds = {"/fake-dri/renderD128": (1001, a.AMDGPU_IDS_FLAGS_FUSION), "/fake-dri/renderD129": (1002, 0)}
@@ -292,8 +302,50 @@ with patch.object(a.os, "open", side_effect=lambda path, flags: fake_fds[path][0
      patch.object(a.fcntl, "ioctl", side_effect=_fake_ioctl):
   ioctl_amd = a.amd_gpus(str(ioctl_kfd), str(ioctl_drm), dev_dri="/fake-dri")
 check("DRM AMDGPU_INFO FUSION flag detects unlisted APUs and keeps small-VRAM dGPUs discrete",
-      [(g["gfx"], g["unified"]) for g in ioctl_amd] == [("gfx1250", True), ("gfx1100", False)],
-      str([(g["gfx"], g["unified"]) for g in ioctl_amd]))
+      [(g["gfx"], g["unified"], g["memory_gib"]) for g in ioctl_amd] == [("gfx1250", True, 80.0), ("gfx1100", False, 2.0)],
+      str([(g["gfx"], g["unified"], g["memory_gib"]) for g in ioctl_amd]))
+
+# Unverified/non-AMD vendor never receives DRM_IOCTL_AMDGPU_INFO; open/ioctl errors fall back cleanly.
+fallback_kfd = Path(os.environ["HOME"]) / "amd-fallback-kfd"
+fallback_drm = Path(os.environ["HOME"]) / "amd-fallback-drm"
+for idx, (ver, minor, cpu_cores, vram_gb, gtt_gb, vendor_id) in enumerate((
+    (120500, 128, 16, 8.0, 56.0, "0x1002"),   # KFD cpu_cores_count > 0 fallback -> unified=True
+    (110501, 129, 0, 64.0, 54.0, "0x1002"),   # AMD_APU_GFX fallback -> unified=True
+    (120500, 130, 0, 2.0, 30.0, "0x1002"),    # vram < 4 GiB fallback -> unified=True
+    (110000, 131, 0, 24.0, 32.0, "0x1002"),   # discrete fallback -> unified=False
+    (110000, 132, 0, 24.0, 32.0, None),       # missing vendor -> ioctl never attempted -> unified=False
+)):
+  node = fallback_kfd / str(idx + 1)
+  node.mkdir(parents=True)
+  (node / "properties").write_text(
+      f"cpu_cores_count {cpu_cores}\ngfx_target_version {ver}\ndrm_render_minor {minor}\nsimd_count 64\nsimd_per_cu 2\n"
+  )
+  dev = fallback_drm / f"renderD{minor}" / "device"
+  dev.mkdir(parents=True)
+  if vendor_id is not None:
+    (dev / "vendor").write_text(f"{vendor_id}\n")
+  (dev / "mem_info_vram_total").write_text(f"{int(vram_gb * 2**30)}\n")
+  (dev / "mem_info_gtt_total").write_text(f"{int(gtt_gb * 2**30)}\n")
+expected_fallback = [("gfx1250", True), ("gfx1151", True), ("gfx1250", True), ("gfx1100", False), ("gfx1100", False)]
+for err_name, err in (("PermissionError", PermissionError("EACCES")), ("FileNotFoundError", FileNotFoundError("ENOENT"))):
+  opened_paths = []
+  def _fail_open(path, flags, _err=err, _paths=opened_paths):
+    _paths.append(path)
+    raise _err
+  with patch.object(a.os, "open", side_effect=_fail_open):
+    fb_amd = a.amd_gpus(str(fallback_kfd), str(fallback_drm), dev_dri="/fake-dri")
+  check(f"AMD unified detection falls back cleanly when render node open raises {err_name}",
+        [(g["gfx"], g["unified"]) for g in fb_amd] == expected_fallback
+        and "/fake-dri/renderD132" not in opened_paths,
+        str(([(g["gfx"], g["unified"]) for g in fb_amd], opened_paths)))
+closed_fds = []
+with patch.object(a.os, "open", return_value=777), \
+     patch.object(a.os, "close", side_effect=closed_fds.append), \
+     patch.object(a.fcntl, "ioctl", side_effect=OSError(_errno.ENOTTY, "Inappropriate ioctl for device")):
+  enotty_amd = a.amd_gpus(str(fallback_kfd), str(fallback_drm), dev_dri="/fake-dri")
+check("AMD unified detection closes fd and falls back cleanly when ioctl raises ENOTTY",
+      [(g["gfx"], g["unified"]) for g in enotty_amd] == expected_fallback and closed_fds == [777, 777, 777, 777],
+      str(([(g["gfx"], g["unified"]) for g in enotty_amd], closed_fds)))
 
 # Discrete NVIDIA GPUs on x86: detected via nvidia-smi, classed by vram_class, and outrank iGPUs.
 smi_rows = [
@@ -419,15 +471,104 @@ gorgon_stock = {"vendor": "amd", "family": "amd-strix-halo", "vram_gib": 4.0, "g
 gorgon_raised = {"vendor": "amd", "family": "amd-strix-halo", "vram_gib": 4.0, "gtt_gib": 176.57, "memory_gib": 180.57, "unified": True}
 uma64_stock = {"vendor": "amd", "family": "amd-strix-halo", "vram_gib": 64.0, "gtt_gib": 31.0, "memory_gib": 95.0, "unified": True}
 uma64_full = {"vendor": "amd", "family": "amd-strix-halo", "vram_gib": 64.0, "gtt_gib": 64.0, "memory_gib": 128.0, "unified": True}
-dgpu_amd = {"vendor": "amd", "family": "amd-gfx1100", "vram_gib": 24.0, "gtt_gib": 32.0, "memory_gib": 56.0, "unified": False}
+uma96_stock = {"vendor": "amd", "family": "amd-strix-halo", "vram_gib": 96.0, "gtt_gib": 15.0, "memory_gib": 111.0, "unified": True}
+dgpu_amd = {"vendor": "amd", "family": "amd-gfx1100", "vram_gib": 24.0, "gtt_gib": 32.0, "memory_gib": 24.0, "unified": False}
+page = os.sysconf("SC_PAGE_SIZE")
 check("gpu_memory_ceiling_gib accounts for BIOS UMA carve-out without double-counting VRAM and GTT",
       a.gpu_memory_ceiling_gib(gorgon_stock, 184.57) == 180.57
       and a.gpu_memory_ceiling_gib(gorgon_raised, 184.57) == 180.57
       and a.gpu_memory_ceiling_gib(uma64_stock, 62.0) == 118.0
       and a.gpu_memory_ceiling_gib(uma64_full, 64.0) == 128.0
-      and a.gpu_memory_ceiling_gib(dgpu_amd, 128.0) == 56.0
+      and a.gpu_memory_ceiling_gib(uma96_stock, 30.0) == 118.0
+      and a.gpu_pages_limit(30 * 2**30) == 22 * 2**30 // page
+      and a.gpu_memory_ceiling_gib(dgpu_amd, 128.0) == 24.0
       and a.gpu_pages_limit(6 * 2**30) == 0)
-page = os.sysconf("SC_PAGE_SIZE")
+
+# machine_profile ram_class includes BIOS-carved UMA VRAM for unified AMD APUs only.
+for label, mem_gib, gpu_fixture, want_class, want_max in (
+    ("128 GB APU with 64 GiB UMA classifies as 128 GB", 62.0, uma64_stock, 128, 118.0),
+    ("128 GB APU with 96 GiB UMA classifies as 128 GB", 30.0, uma96_stock, 128, 118.0),
+    ("192 GB Gorgon Halo with 4 GiB UMA classifies as 192 GB", 184.57, gorgon_raised, 192, 180.57),
+    ("64 GB host with discrete AMD 24 GiB card keeps 64 GB ram_class and 24 GiB max_memory_gib", 62.0, dgpu_amd, 64, 24.0),
+):
+  with patch.object(a, "platform_name", return_value="x86"), \
+       patch.object(a, "amd_gpus", return_value=[dict(gpu_fixture)]), \
+       patch.object(a, "intel_gpus", return_value=[]), \
+       patch.object(a, "nvidia_gpus", return_value=[]), \
+       patch.object(a, "meminfo", return_value={"MemTotal": int(round(mem_gib * 2**30))}):
+    mp = a.machine_profile()
+  check(label, mp["ram_class"] == want_class and mp["gpus"][0]["max_memory_gib"] == want_max, str(mp))
+
+# High-UMA 96 GiB APU (MemTotal=30 GiB): fits() checks both total unified memory and host RAM reserve.
+uma96_sysfs = Path(os.environ["HOME"]) / "amd-uma96-sysfs"
+uma96_sysfs.mkdir()
+(uma96_sysfs / "mem_info_vram_total").write_text(f"{96 * 2**30}\n")
+(uma96_sysfs / "mem_info_vram_used").write_text(f"{1 * 2**30}\n")
+(uma96_sysfs / "mem_info_gtt_used").write_text("0\n")
+uma96_raised = {"vendor": "amd", "family": "amd-strix-halo", "vram_gib": 96.0, "gtt_gib": 22.0, "memory_gib": 118.0, "max_memory_gib": 118.0, "unified": True, "sysfs": str(uma96_sysfs)}
+uma96_profile = {"platform": "x86", "ram_gib": 30.0, "ram_class": 128, "gpus": [uma96_raised]}
+big_unified_v = {"ctx": 65536, "peak_ram_gib": 100, "peak_gpu_gib": 92}
+check("96 GiB UMA APU fits models within unified memory and host RAM reserve",
+      a.fits(big_unified_v, uma96_profile, uma96_raised)[0]
+      and a.fits({"peak_ram_gib": 115, "peak_gpu_gib": 115}, uma96_profile, uma96_raised)[0]
+      and not a.fits({"peak_ram_gib": 119, "peak_gpu_gib": 115}, uma96_profile, uma96_raised)[0]
+      and not a.fits({"peak_ram_gib": 40, "peak_gpu_gib": 15}, uma96_profile, uma96_raised)[0]
+      and not a.fits({"peak_ram_gib": 25, "peak_gpu_gib": 0}, uma96_profile, uma96_raised)[0])
+
+# free_memory(), start_fit(), check_headroom() and reclaim_page_cache() on 96 GiB UMA and discrete AMD GPUs.
+with patch.object(a, "meminfo", return_value={"MemTotal": 30 * 2**30, "MemAvailable": 22 * 2**30, "MemFree": 10 * 2**30}):
+  check("free_memory includes free BIOS UMA VRAM on unified AMD APU without double-counting",
+        a.free_memory(uma96_raised) == (117.0, 117.0), str(a.free_memory(uma96_raised)))
+  check("start_fit admits a 100 GiB model on 96 GiB UMA APU when UMA VRAM + host RAM suffice",
+        a.start_fit({"variant": big_unified_v}, uma96_profile) == (True, ""))
+  with patch.object(a, "reclaim_page_cache") as reclaim_mock:
+    check("check_headroom admits the 100 GiB model and reclaims only the 8 GiB Linux host RAM need",
+          a.check_headroom(big_unified_v, uma96_raised) == (117.0, 117.0) and reclaim_mock.call_args.args == (8.0,))
+  with patch("builtins.open", mock_open()) as opened:
+    a.reclaim_page_cache(0)
+    check("reclaim_page_cache skips reclamation when host RAM need is 0", not opened.called)
+# Host RAM shortage (only 6 GiB MemAvailable, model needs 8 GiB host RAM outside UMA VRAM) is rejected.
+with patch.object(a, "meminfo", return_value={"MemTotal": 30 * 2**30, "MemAvailable": 6 * 2**30, "MemFree": 2 * 2**30}), \
+     patch.object(a.time, "sleep"), patch.object(a, "top_memory_users", return_value="browser (16 GiB)"):
+  check("start_fit rejects a model whose host RAM exceeds free host RAM even when UMA VRAM is free",
+        a.start_fit({"variant": big_unified_v}, uma96_profile) == (False, "Not enough memory"))
+  raises("check_headroom reports host RAM shortage outside UMA VRAM",
+         lambda: a.check_headroom(big_unified_v, uma96_raised), "host RAM outside UMA VRAM")
+# Model A running in UMA VRAM (68 GiB used) + 2 GiB host RAM -> 27 GiB UMA free, 20 GiB host free -> 47 GiB available, 49 GiB GPU free.
+(uma96_sysfs / "mem_info_vram_used").write_text(f"{69 * 2**30}\n")
+with patch.object(a, "meminfo", return_value={"MemTotal": 30 * 2**30, "MemAvailable": 20 * 2**30, "MemFree": 10 * 2**30}):
+  check("free_memory tracks remaining UMA VRAM and GTT without double-counting when a model is running",
+        a.free_memory(uma96_raised) == (47.0, 49.0), str(a.free_memory(uma96_raised)))
+  check("start_fit admits a second model spilling into GTT when host RAM covers spillover, and rejects one that doesn't",
+        a.start_fit({"variant": {"peak_ram_gib": 42, "peak_gpu_gib": 40}}, uma96_profile) == (True, "")
+        and a.start_fit({"variant": {"peak_ram_gib": 48, "peak_gpu_gib": 46}}, uma96_profile) == (False, "Not enough memory"))
+# GTT spillover on 64 GiB UMA (VRAM full, 29 GiB GTT used, 17 GiB MemAvailable) does not double-count gtt_used.
+uma64_sysfs = Path(os.environ["HOME"]) / "amd-uma64-sysfs"
+uma64_sysfs.mkdir()
+(uma64_sysfs / "mem_info_vram_total").write_text(f"{64 * 2**30}\n")
+(uma64_sysfs / "mem_info_vram_used").write_text(f"{64 * 2**30}\n")
+(uma64_sysfs / "mem_info_gtt_used").write_text(f"{29 * 2**30}\n")
+uma64_active = {"vendor": "amd", "family": "amd-strix-halo", "vram_gib": 64.0, "gtt_gib": 54.0, "memory_gib": 118.0, "unified": True, "sysfs": str(uma64_sysfs)}
+with patch.object(a, "meminfo", return_value={"MemAvailable": 17 * 2**30}):
+  check("free_memory does not double-count GTT usage when UMA VRAM is full",
+        a.free_memory(uma64_active) == (17.0, 25.0), str(a.free_memory(uma64_active)))
+# Discrete AMD GPU free_memory counts only VRAM used, ignoring GTT used, and never adds VRAM to available RAM.
+dgpu_sysfs = Path(os.environ["HOME"]) / "amd-dgpu-sysfs"
+dgpu_sysfs.mkdir()
+(dgpu_sysfs / "mem_info_vram_total").write_text(f"{24 * 2**30}\n")
+(dgpu_sysfs / "mem_info_vram_used").write_text(f"{4 * 2**30}\n")
+(dgpu_sysfs / "mem_info_gtt_used").write_text(f"{10 * 2**30}\n")
+with patch.object(a, "meminfo", return_value={"MemAvailable": 40 * 2**30}):
+  check("free_memory on a discrete AMD GPU counts only mem_info_vram_used and ignores mem_info_gtt_used",
+        a.free_memory(dict(dgpu_amd, sysfs=str(dgpu_sysfs))) == (40.0, 20.0),
+        str(a.free_memory(dict(dgpu_amd, sysfs=str(dgpu_sysfs)))))
+# raise_gpu_memory reports total GPU-addressable limit (UMA + TTM GTT) on large-UMA APUs.
+with patch.object(a, "meminfo", return_value={"MemTotal": 62 * 2**30}), \
+     patch.object(a, "_read", return_value=str(54 * 2**30 // page)):
+  raises("raise_gpu_memory message on large-UMA APU reports total GPU-addressable limit (UMA + GTT)",
+         lambda: a.raise_gpu_memory({"peak_gpu_gib": 100, "peak_ram_gib": 100}, dict(uma64_stock, max_memory_gib=118.0)),
+         "map 118.0 GiB, but it addresses 95.0")
+
 with patch.object(a, "pending_pages_limit", return_value=54 * 2**30 // page), patch.object(a, "_read", return_value=str(31 * 2**30 // page)), patch.object(a, "choose_gpu", return_value=halo):
   raises("a model past the current cap waits for the reboot that raises it", lambda: a.check_headroom(needs_more, halo), "until a reboot")
   check("the panel is told to reboot, not that memory is short", a.start_fit({"variant": needs_more}, profile) == (False, a.REBOOT_FOR_GPU_MEMORY))

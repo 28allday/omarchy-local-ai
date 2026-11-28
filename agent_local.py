@@ -111,6 +111,8 @@ BEST_FIELDS = {"text": "recipes", "image": "images", "video": "videos", "music":
 APIS = ("openai", "sdcpp", "acestep", "sa3")
 GFX_FAMILIES = {"gfx1151": "amd-strix-halo", "gfx1150": "amd-strix-point"}
 # Linux UAPI constants from <drm/amdgpu_drm.h> for DRM_IOCTL_AMDGPU_INFO / AMDGPU_INFO_DEV_INFO.
+# DRM_IOCTL_AMDGPU_INFO = _IOW('d', 0x45, struct drm_amdgpu_info [32 bytes]) per asm-generic/ioctl.h
+# (_IOC_WRITE == 1, x86_64/arm64).
 # The kernel sets AMDGPU_IDS_FLAGS_FUSION in drm_amdgpu_info_device.ids_flags (offset 136) iff
 # adev->flags & AMD_IS_APU, distinguishing unified APUs from discrete cards regardless of BIOS UMA size.
 DRM_IOCTL_AMDGPU_INFO = 0x40206445
@@ -324,7 +326,7 @@ def _amd_drm_is_apu(render_node):
 
 
 def _amd_is_unified(device, render_node, props, gfx, vram):
-  if render_node and _read(os.path.join(device, "vendor")) in ("", "0x1002"):
+  if render_node and _read(os.path.join(device, "vendor")) == "0x1002":
     fusion = _amd_drm_is_apu(render_node)
     if fusion is not None:
       return fusion
@@ -369,7 +371,7 @@ def amd_gpus(kfd_root="/sys/class/kfd/kfd/topology/nodes", drm_root="/sys/class/
       "vram_gib": round(gib(vram), 2),
       "gtt_gib": round(gib(gtt), 2),
       "unified": unified,
-      "memory_gib": round(gib(vram + gtt), 2),
+      "memory_gib": round(gib(vram + gtt if unified else vram), 2),
       "sysfs": device,
     })
   return gpus
@@ -503,6 +505,13 @@ def gpu_memory_label(profile, gpu):
   return f"{size} GB VRAM" if kind == "vram_class" else f"{size} GB"
 
 
+def _uma_vram_gib(gpu):
+  """BIOS-carved UMA VRAM excluded from Linux MemTotal (unified AMD APUs only)."""
+  if gpu and gpu.get("vendor") == "amd" and gpu.get("unified"):
+    return gpu.get("vram_gib", 0)
+  return 0
+
+
 def gpu_memory_ceiling_gib(gpu, ram_gib):
   """The most memory this GPU can be given to address: a unified AMD GPU's cap can rise to its
   BIOS UMA carve-out plus all of Linux-visible RAM but the desktop's reserve (since BIOS carves
@@ -510,7 +519,7 @@ def gpu_memory_ceiling_gib(gpu, ram_gib):
   to the three quarters Mesa lets it address (xe sizes its own share at all of RAM, so the
   kernel's page limit is all that holds it lower), any other GPU has what it has."""
   if gpu["vendor"] == "amd" and gpu.get("unified"):
-    return round(max(gpu["memory_gib"], gpu.get("vram_gib", 0) + max(0, ram_gib - RESERVE_GIB)), 2)
+    return round(max(gpu["memory_gib"], _uma_vram_gib(gpu) + max(0, ram_gib - RESERVE_GIB)), 2)
   if gpu["vendor"] == "intel":
     return round(max(gpu["memory_gib"], min(ram_gib * INTEL_MEMORY_SHARE, ram_gib - RESERVE_GIB)), 2)
   return gpu["memory_gib"]
@@ -531,7 +540,7 @@ def gpu_memory_pending(variant, gpu):
     return False
   pending = pending_pages_limit()
   current = int(_read(TTM_PAGES_LIMIT, "0") or 0)
-  return pending > current and gib(pending * os.sysconf("SC_PAGE_SIZE")) + gpu.get("vram_gib", 0) >= variant["peak_gpu_gib"]
+  return pending > current and gib(pending * os.sysconf("SC_PAGE_SIZE")) + _uma_vram_gib(gpu) >= variant["peak_gpu_gib"]
 
 
 def gpu_short_error(variant, gpu):
@@ -553,15 +562,16 @@ def raise_gpu_memory(variant, gpu, detach=False):
   if variant["peak_gpu_gib"] <= gpu["memory_gib"] or variant["peak_gpu_gib"] > gpu.get("max_memory_gib", gpu["memory_gib"]):
     return
   pages = gpu_pages_limit(meminfo().get("MemTotal", 0))
+  limit_gib = gib(pages * os.sysconf("SC_PAGE_SIZE")) + _uma_vram_gib(gpu)
   if int(_read(TTM_PAGES_LIMIT, "0") or 0) >= pages:
     hint = ": amdgpu.gttsize on the kernel command line may be holding it lower" if gpu["vendor"] == "amd" else ""
-    raise LocalError(f"The kernel already lets the GPU map {gib(pages * os.sysconf('SC_PAGE_SIZE')):.1f} GiB, but it addresses {gpu['memory_gib']:.1f}{hint}")
+    raise LocalError(f"The kernel already lets the GPU map {limit_gib:.1f} GiB, but it addresses {gpu['memory_gib']:.1f}{hint}")
   if pending_pages_limit() >= pages:
     return
   if not shutil.which("limine-mkinitcpio"):
     raise LocalError(f"The model needs {variant['peak_gpu_gib']:g} GiB of GPU-addressable memory and the kernel lets this GPU map {gpu['memory_gib']:.1f}. "
                      f"Add ttm.pages_limit={pages} to the kernel command line and reboot.")
-  say(f"Raising the GPU memory limit to {gib(pages * os.sysconf('SC_PAGE_SIZE')):.0f} GiB from the next boot, which rebuilds the boot image")
+  say(f"Raising the GPU memory limit to {limit_gib:.0f} GiB from the next boot, which rebuilds the boot image")
   argv = ["pkexec" if detach else "sudo", "/usr/bin/bash", "-c", GPU_MEMORY_SCRIPT, "omarchy-local-ai", GPU_MEMORY_DROP_IN, str(pages)]
   status = subprocess.run(argv).returncode
   if detach and status == 126:
@@ -593,7 +603,8 @@ def machine_profile():
     gpus.append({"vendor": "nvidia", "family": NVIDIA_UNIFIED_FAMILIES[platform], "render_node": "", "vram_gib": 0, "gtt_gib": 0, "unified": True, "memory_gib": round(ram, 2), "sysfs": ""})
   else:
     gpus.extend(nvidia_gpus())
-  profile = {"platform": platform, "ram_gib": round(ram, 2), "ram_class": ram_class(ram), "gpus": gpus}
+  uma_vram = sum(_uma_vram_gib(gpu) for gpu in gpus)
+  profile = {"platform": platform, "ram_gib": round(ram, 2), "ram_class": ram_class(ram + uma_vram), "gpus": gpus}
   pair = cached_pair(profile)
   if pair:
     local = next(gpu for gpu in gpus if gpu["family"] in PAIR_FAMILIES)
@@ -1411,8 +1422,14 @@ def fits(variant, profile, gpu):
   ceiling = gpu.get("max_memory_gib", gpu["memory_gib"])
   if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > ceiling:
     return False, f"needs {variant['peak_gpu_gib']:g} GiB GPU-addressable memory, this GPU has {ceiling:.1f}"
-  if variant["peak_ram_gib"] + RESERVE_GIB > profile["ram_gib"]:
-    return False, f"needs {variant['peak_ram_gib']:g} GiB RAM plus {RESERVE_GIB} GiB for the desktop, this machine has {profile['ram_gib']:.1f}"
+  uma = _uma_vram_gib(gpu)
+  total_ram = profile["ram_gib"] + uma
+  if variant["peak_ram_gib"] + RESERVE_GIB > total_ram:
+    return False, f"needs {variant['peak_ram_gib']:g} GiB RAM plus {RESERVE_GIB} GiB for the desktop, this machine has {total_ram:.1f}"
+  if uma > 0:
+    host_ram = max(0, variant["peak_ram_gib"] - max(0, variant["peak_gpu_gib"]))
+    if host_ram + RESERVE_GIB > profile["ram_gib"]:
+      return False, f"needs {host_ram:g} GiB host RAM plus {RESERVE_GIB} GiB for the desktop, this machine has {profile['ram_gib']:.1f}"
   return True, ""
 
 
@@ -2724,6 +2741,40 @@ def send_warmup(rid, key, warmup, pieces):
       return
 
 
+def _amd_vram_used_bytes(gpu):
+  return int(_read(os.path.join(gpu["sysfs"], "mem_info_vram_used"), "0") or 0)
+
+
+def _amd_gtt_used_bytes(gpu):
+  return int(_read(os.path.join(gpu["sysfs"], "mem_info_gtt_used"), "0") or 0)
+
+
+def _uma_vram_free_gib(gpu, vram_used=None):
+  """Free BIOS-carved UMA VRAM on a unified AMD APU, in GiB (0 for all other GPUs)."""
+  uma = _uma_vram_gib(gpu)
+  if not uma or not gpu.get("sysfs"):
+    return 0.0
+  total = int(_read(os.path.join(gpu["sysfs"], "mem_info_vram_total"), "0") or 0)
+  used = _amd_vram_used_bytes(gpu) if vram_used is None else vram_used
+  return max(0.0, gib(total - used) if total > 0 else uma - gib(used))
+
+
+def _host_ram_need_gib(variant, uma_free_gib):
+  """Linux host RAM needed to start `variant`, given `uma_free_gib` of free BIOS UMA VRAM.
+  At most min(peak_gpu_gib, uma_free_gib) can land in UMA VRAM; host-only allocations plus
+  any GPU spillover into GTT must come from Linux host RAM."""
+  gpu_in_uma = min(max(0.0, variant["peak_gpu_gib"]), max(0.0, uma_free_gib))
+  return max(0.0, start_needs_gib(variant) - gpu_in_uma)
+
+
+def _has_headroom(variant, available, gpu_free, uma_free=0.0):
+  if available < start_needs_gib(variant):
+    return False
+  if uma_free > 0 and available - uma_free < _host_ram_need_gib(variant, uma_free):
+    return False
+  return variant["peak_gpu_gib"] <= 0 or gpu_free >= variant["peak_gpu_gib"]
+
+
 def free_memory(gpu):
   mem = meminfo()
   # Pages a GPU driver has freed wait in its pool (GPUReclaim), which MemAvailable leaves out:
@@ -2731,8 +2782,13 @@ def free_memory(gpu):
   available = gib(mem.get("MemAvailable", 0) + mem.get("GPUReclaim", 0))
   gpu_free = gpu["memory_gib"]
   if gpu.get("sysfs"):
-    used = int(_read(os.path.join(gpu["sysfs"], "mem_info_gtt_used"), "0") or 0) + int(_read(os.path.join(gpu["sysfs"], "mem_info_vram_used"), "0") or 0)
-    gpu_free = gpu["memory_gib"] - gib(used)
+    vram_used = _amd_vram_used_bytes(gpu)
+    if gpu.get("unified"):
+      used = vram_used + _amd_gtt_used_bytes(gpu)
+      gpu_free = max(0.0, gpu["memory_gib"] - gib(used))
+      available += _uma_vram_free_gib(gpu, vram_used=vram_used)
+    else:
+      gpu_free = max(0.0, gpu["memory_gib"] - gib(vram_used))
   elif gpu["vendor"] == "intel":
     gpu_free = gpu["memory_gib"] - gib(mem.get("GPUActive", 0))
   elif gpu["vendor"] == "nvidia" and not gpu.get("unified"):
@@ -2811,6 +2867,8 @@ def reclaim_page_cache(need_gib):
   (GB10, N1x) CUDA doesn't count it as reclaimable at all, so a model that fits can fail to load.
   Reclaiming it first hands the model that memory whole. Where the kernel can't, the start goes
   ahead as before."""
+  if need_gib <= 0:
+    return
   mem = meminfo()
   short = need_gib + RECLAIM_MARGIN_GIB - gib(mem.get("MemFree", 0) + mem.get("GPUReclaim", 0))
   if short <= 0:
@@ -2829,18 +2887,27 @@ def check_headroom(variant, gpu):
     peer_headroom(gpu["peer"], variant)
   for _ in range(15):
     available, gpu_free = free_memory(gpu)
-    if available >= start_needs_gib(variant) and (variant["peak_gpu_gib"] <= 0 or gpu_free >= variant["peak_gpu_gib"]):
-      reclaim_page_cache(start_needs_gib(variant))
+    uma_free = _uma_vram_free_gib(gpu)
+    if _has_headroom(variant, available, gpu_free, uma_free):
+      reclaim_page_cache(_host_ram_need_gib(variant, uma_free))
       return free_memory(gpu)
     time.sleep(1)
   running = [rid for rid in known_models() if unit_active(rid)]
   names = [(load_model(rid) or {}).get("recipe", {}).get("name", rid) for rid in running]
   need = start_needs_gib(variant)
-  short = f"{NOT_ENOUGH_MEMORY} (needs {need:g} GiB)"
-  gpu_detail = (f" and {variant['peak_gpu_gib']:g} GiB GPU-addressable; {available:.1f} GiB RAM and {gpu_free:.1f} GiB GPU are free.\n"
-                if variant["peak_gpu_gib"] > 0 else f"; {available:.1f} GiB RAM is free.\n")
+  host_need = _host_ram_need_gib(variant, uma_free)
+  host_available = available - uma_free
+  if uma_free > 0 and available >= need and host_available < host_need:
+    short = f"{NOT_ENOUGH_MEMORY} (needs {host_need:g} GiB host RAM)"
+    headline = (f"Not enough free host RAM right now: the model needs {host_need:g} GiB host RAM "
+                f"outside UMA VRAM; {host_available:.1f} GiB host RAM is free.\n")
+  else:
+    short = f"{NOT_ENOUGH_MEMORY} (needs {need:g} GiB)"
+    gpu_detail = (f" and {variant['peak_gpu_gib']:g} GiB GPU-addressable; {available:.1f} GiB RAM and {gpu_free:.1f} GiB GPU are free.\n"
+                  if variant["peak_gpu_gib"] > 0 else f"; {available:.1f} GiB RAM is free.\n")
+    headline = f"Not enough free memory right now: the model needs {need:g} GiB RAM{gpu_detail}"
   raise LocalError(
-    f"Not enough free memory right now: the model needs {need:g} GiB RAM{gpu_detail}"
+    headline
     + (f"Local models running: {', '.join(running)} (stop one with: omarchy models stop <recipe>)\n" if running else "")
     + f"Largest memory users: {top_memory_users()}",
     short=short,
@@ -4092,7 +4159,7 @@ def start_fit(manifest, profile):
   if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > gpu["memory_gib"]:
     return False, gpu_short_error(variant, gpu).short
   available, gpu_free = free_memory(gpu)
-  if available >= start_needs_gib(variant) and (variant["peak_gpu_gib"] <= 0 or gpu_free >= variant["peak_gpu_gib"]):
+  if _has_headroom(variant, available, gpu_free, _uma_vram_free_gib(gpu)):
     return True, ""
   return False, "Not enough memory"
 
@@ -4143,7 +4210,7 @@ def add_clip_lengths(record, catalog, profile, pending=None):
     others = {other_id: held for other_id, held in holding.items() if other_id != rid}
     room = gpu["memory_gib"] - sum(peak_gpu for other_card, peak_gpu, _ in others.values() if other_card == card)
     if gpu.get("unified"):
-      room = min(room, profile["ram_gib"] + gpu.get("vram_gib", 0) - RESERVE_GIB - sum(peak_ram for _, _, peak_ram in others.values()))
+      room = min(room, profile["ram_gib"] + _uma_vram_gib(gpu) - RESERVE_GIB - sum(peak_ram for _, _, peak_ram in others.values()))
     model["max_seconds"] = clip_seconds(recipe["video"], manifest["variant"]["peak_gpu_gib"], room)
 
 
