@@ -227,6 +227,74 @@ found_amd = a.amd_gpus(str(kfd), str(amd_drm))
 check("display-only AMD iGPUs (< 8 CUs) are excluded while APUs and discrete cards stay",
       [g["family"] for g in found_amd] == ["amd-gfx1103", "amd-strix-halo", "amd-gfx1100"], str([g["family"] for g in found_amd]))
 
+# AMD APU unified detection across BIOS UMA carve-out sizes (4 GiB, 64 GiB, 96 GiB) vs discrete GPUs.
+uma_kfd = Path(os.environ["HOME"]) / "amd-uma-kfd"
+uma_drm = Path(os.environ["HOME"]) / "amd-uma-drm"
+uma_cases = (
+    (110501, 128, 80, 2, 0, 4.0, 176.57),    # Framework Desktop Gorgon Halo: 4.0 GiB BIOS UMA + 176.57 GiB GTT
+    (110501, 129, 80, 2, 0, 64.0, 54.0),     # Strix/Gorgon Halo with 64 GiB BIOS UMA
+    (110501, 130, 80, 2, 0, 96.0, 15.0),     # Strix/Gorgon Halo with 96 GiB BIOS UMA
+    (110000, 131, 96, 2, 0, 24.0, 32.0),     # Discrete RX 7900 XTX (24 GiB VRAM)
+    (120001, 132, 64, 2, 0, 16.0, 32.0),     # Discrete RX 9070 XT (16 GiB VRAM)
+    (120500, 133, 64, 2, 16, 8.0, 56.0),     # Unknown gfx with KFD cpu_cores_count > 0 -> unified
+)
+for idx, (ver, minor, simd, per_cu, cpu_cores, vram_gb, gtt_gb) in enumerate(uma_cases):
+  node = uma_kfd / str(idx + 1)
+  node.mkdir(parents=True)
+  (node / "properties").write_text(
+      f"cpu_cores_count {cpu_cores}\ngfx_target_version {ver}\ndrm_render_minor {minor}\nsimd_count {simd}\nsimd_per_cu {per_cu}\n"
+  )
+  dev = uma_drm / f"renderD{minor}" / "device"
+  dev.mkdir(parents=True)
+  (dev / "vendor").write_text("0x1002\n")
+  (dev / "mem_info_vram_total").write_text(f"{int(round(vram_gb * 2**30))}\n")
+  (dev / "mem_info_gtt_total").write_text(f"{int(round(gtt_gb * 2**30))}\n")
+uma_amd = a.amd_gpus(str(uma_kfd), str(uma_drm))
+check("AMD APUs with >= 4 GiB BIOS UMA (4/64/96 GiB) are unified while discrete AMD cards are not",
+      [(g["gfx"], g["vram_gib"], g["unified"]) for g in uma_amd] == [
+          ("gfx1151", 4.0, True),
+          ("gfx1151", 64.0, True),
+          ("gfx1151", 96.0, True),
+          ("gfx1100", 24.0, False),
+          ("gfx1201", 16.0, False),
+          ("gfx1250", 8.0, True),
+      ], str([(g["gfx"], g["vram_gib"], g["unified"]) for g in uma_amd]))
+check("Gorgon Halo 4.0 GiB UMA + 176.57 GiB GTT reports unified=True and 180.57 GiB memory",
+      uma_amd[0]["unified"] and uma_amd[0]["vram_gib"] == 4.0 and uma_amd[0]["gtt_gib"] == 176.57 and uma_amd[0]["memory_gib"] == 180.57,
+      str(uma_amd[0]))
+
+# DRM_IOCTL_AMDGPU_INFO (AMDGPU_IDS_FLAGS_FUSION) authoritatively distinguishes future APUs from dGPUs.
+import ctypes as _ctypes, struct as _struct
+ioctl_kfd = Path(os.environ["HOME"]) / "amd-ioctl-kfd"
+ioctl_drm = Path(os.environ["HOME"]) / "amd-ioctl-drm"
+for idx, (ver, minor, vram_gb, gtt_gb) in enumerate((
+    (120500, 128, 16.0, 64.0),  # Future unlisted APU with 16 GiB UMA -> FUSION=1 -> unified=True
+    (110000, 129, 2.0, 32.0),   # Small-VRAM dGPU -> FUSION=0 -> unified=False
+)):
+  node = ioctl_kfd / str(idx + 1)
+  node.mkdir(parents=True)
+  (node / "properties").write_text(f"gfx_target_version {ver}\ndrm_render_minor {minor}\nsimd_count 64\nsimd_per_cu 2\n")
+  dev = ioctl_drm / f"renderD{minor}" / "device"
+  dev.mkdir(parents=True)
+  (dev / "vendor").write_text("0x1002\n")
+  (dev / "mem_info_vram_total").write_text(f"{int(vram_gb * 2**30)}\n")
+  (dev / "mem_info_gtt_total").write_text(f"{int(gtt_gb * 2**30)}\n")
+fake_fds = {"/fake-dri/renderD128": (1001, a.AMDGPU_IDS_FLAGS_FUSION), "/fake-dri/renderD129": (1002, 0)}
+fd_to_flags = {fd: flags for fd, flags in fake_fds.values()}
+def _fake_ioctl(fd, request, req):
+  assert request == a.DRM_IOCTL_AMDGPU_INFO
+  ptr, size, query = _struct.unpack_from("=QII", req, 0)
+  assert query == a.AMDGPU_INFO_DEV_INFO and size >= a.AMDGPU_IDS_FLAGS_OFFSET + 8
+  _ctypes.memmove(ptr + a.AMDGPU_IDS_FLAGS_OFFSET, _struct.pack("=Q", fd_to_flags[fd]), 8)
+  return 0
+with patch.object(a.os, "open", side_effect=lambda path, flags: fake_fds[path][0]), \
+     patch.object(a.os, "close"), \
+     patch.object(a.fcntl, "ioctl", side_effect=_fake_ioctl):
+  ioctl_amd = a.amd_gpus(str(ioctl_kfd), str(ioctl_drm), dev_dri="/fake-dri")
+check("DRM AMDGPU_INFO FUSION flag detects unlisted APUs and keeps small-VRAM dGPUs discrete",
+      [(g["gfx"], g["unified"]) for g in ioctl_amd] == [("gfx1250", True), ("gfx1100", False)],
+      str([(g["gfx"], g["unified"]) for g in ioctl_amd]))
+
 # Discrete NVIDIA GPUs on x86: detected via nvidia-smi, classed by vram_class, and outrank iGPUs.
 smi_rows = [
     "0, NVIDIA GeForce RTX 5070 Laptop GPU, 8151, 12.0, GPU-1111",
@@ -345,10 +413,25 @@ with patch.object(a, "platform_name", return_value="x86"), patch.object(a, "amd_
 check("an Intel GPU fits by the three quarters Mesa lets it address once use raises the cap", abs(arc_b390["max_memory_gib"] - 46.7) < 0.1 and a.fits(needs_more, profile, arc_b390)[0]
       and not a.fits(dict(needs_more, peak_gpu_gib=48), profile, arc_b390)[0])
 check("a GPU with VRAM of its own fits only by what it has", not a.fits(needs_more, profile, dict(halo, max_memory_gib=a.gpu_memory_ceiling_gib(dict(halo, unified=False), 62)))[0])
+# Unified AMD APUs with large BIOS UMA carve-outs: vram_gib is carved out before Linux MemTotal,
+# so ceiling is vram_gib + (ram_gib - RESERVE_GIB) without double-counting VRAM + GTT.
+gorgon_stock = {"vendor": "amd", "family": "amd-strix-halo", "vram_gib": 4.0, "gtt_gib": 92.28, "memory_gib": 96.28, "unified": True}
+gorgon_raised = {"vendor": "amd", "family": "amd-strix-halo", "vram_gib": 4.0, "gtt_gib": 176.57, "memory_gib": 180.57, "unified": True}
+uma64_stock = {"vendor": "amd", "family": "amd-strix-halo", "vram_gib": 64.0, "gtt_gib": 31.0, "memory_gib": 95.0, "unified": True}
+uma64_full = {"vendor": "amd", "family": "amd-strix-halo", "vram_gib": 64.0, "gtt_gib": 64.0, "memory_gib": 128.0, "unified": True}
+dgpu_amd = {"vendor": "amd", "family": "amd-gfx1100", "vram_gib": 24.0, "gtt_gib": 32.0, "memory_gib": 56.0, "unified": False}
+check("gpu_memory_ceiling_gib accounts for BIOS UMA carve-out without double-counting VRAM and GTT",
+      a.gpu_memory_ceiling_gib(gorgon_stock, 184.57) == 180.57
+      and a.gpu_memory_ceiling_gib(gorgon_raised, 184.57) == 180.57
+      and a.gpu_memory_ceiling_gib(uma64_stock, 62.0) == 118.0
+      and a.gpu_memory_ceiling_gib(uma64_full, 64.0) == 128.0
+      and a.gpu_memory_ceiling_gib(dgpu_amd, 128.0) == 56.0
+      and a.gpu_pages_limit(6 * 2**30) == 0)
 page = os.sysconf("SC_PAGE_SIZE")
 with patch.object(a, "pending_pages_limit", return_value=54 * 2**30 // page), patch.object(a, "_read", return_value=str(31 * 2**30 // page)), patch.object(a, "choose_gpu", return_value=halo):
   raises("a model past the current cap waits for the reboot that raises it", lambda: a.check_headroom(needs_more, halo), "until a reboot")
   check("the panel is told to reboot, not that memory is short", a.start_fit({"variant": needs_more}, profile) == (False, a.REBOOT_FOR_GPU_MEMORY))
+  check("a pending ttm.pages_limit never applies to a discrete GPU", not a.gpu_memory_pending(needs_more, dgpu_amd))
 with patch.object(a, "pending_pages_limit", return_value=0), patch.object(a, "_read", return_value=str(31 * 2**30 // page)), patch.object(a, "choose_gpu", return_value=halo):
   raises("with no raise waiting, use is named instead of a reboot", lambda: a.check_headroom(needs_more, halo), "use raises its memory limit")
   check("and the panel isn't told a reboot would help", a.start_fit({"variant": needs_more}, profile) == (False, a.GPU_TOO_SMALL))
@@ -393,6 +476,15 @@ unified = {"h3": {"variant": {"peak_gpu_gib": 46, "peak_ram_gib": 46}}, "qwen": 
 with patch.object(a, "load_model", side_effect=unified.get), patch.object(a, "choose_gpu", return_value=dict(gpu, family="nvidia-gb10", unified=True, memory_gib=120)):
   a.add_clip_lengths(record, catalog_h3, dict(profile, ram_gib=120))
 check("a GPU sharing RAM leaves room for the desktop and the other models' RAM", record["models"]["h3"]["max_seconds"] == 9)
+record = {"models": {"h3": {"kind": "video", "unit": "active"}, "qwen": {"kind": "text", "unit": "active"}}}
+gorgon_models = {"h3": {"variant": {"peak_gpu_gib": 38, "peak_ram_gib": 38}}, "qwen": {"variant": {"peak_gpu_gib": 100, "peak_ram_gib": 120}}}
+with patch.object(a, "load_model", side_effect=gorgon_models.get), patch.object(a, "choose_gpu", return_value=dict(gpu, **gorgon_raised)):
+  a.add_clip_lengths(record, catalog_h3, dict(profile, ram_gib=184.57))
+check("unified Gorgon Halo (4 GiB UMA) applies unified RAM reserve for video max_seconds", record["models"]["h3"]["max_seconds"] == 8, str(record["models"]["h3"]))
+record = {"models": {"h3": {"kind": "video", "unit": "active"}}}
+with patch.object(a, "load_model", side_effect={"h3": manifests["h3"]}.get), patch.object(a, "choose_gpu", return_value=dict(gpu, vram_gib=64.0, gtt_gib=54.0, memory_gib=118.0, unified=True)):
+  a.add_clip_lengths(record, catalog_h3, dict(profile, ram_gib=62.0))
+check("high-UMA unified APU includes its BIOS UMA carve-out in video max_seconds room", record["models"]["h3"]["max_seconds"] == 15, str(record["models"]["h3"]))
 
 # The root script against a limine-mkinitcpio that fails a kernel and still exits 0, as it does.
 fake = Path(os.environ["HOME"]) / "fake-limine"

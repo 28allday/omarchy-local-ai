@@ -10,6 +10,7 @@ server answers only with the key. See docs/engine.md.
 import argparse
 import concurrent.futures
 import contextlib
+import ctypes
 import fcntl
 import fnmatch
 import hashlib
@@ -109,6 +110,20 @@ BEST_FIELDS = {"text": "recipes", "image": "images", "video": "videos", "music":
 # acestep.cpp's / sa3-server's list of the models it found.
 APIS = ("openai", "sdcpp", "acestep", "sa3")
 GFX_FAMILIES = {"gfx1151": "amd-strix-halo", "gfx1150": "amd-strix-point"}
+# Linux UAPI constants from <drm/amdgpu_drm.h> for DRM_IOCTL_AMDGPU_INFO / AMDGPU_INFO_DEV_INFO.
+# The kernel sets AMDGPU_IDS_FLAGS_FUSION in drm_amdgpu_info_device.ids_flags (offset 136) iff
+# adev->flags & AMD_IS_APU, distinguishing unified APUs from discrete cards regardless of BIOS UMA size.
+DRM_IOCTL_AMDGPU_INFO = 0x40206445
+AMDGPU_INFO_DEV_INFO = 0x16
+AMDGPU_IDS_FLAGS_OFFSET = 136
+AMDGPU_IDS_FLAGS_FUSION = 0x1
+# Known AMD APU GFX IP targets (exclusively integrated/unified architectures), used as a
+# sysfs-only fallback when the DRM render node ioctl isn't available.
+AMD_APU_GFX = frozenset({
+  "gfx902", "gfx909", "gfx90c",
+  "gfx1033", "gfx1035", "gfx1036",
+  "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1153",
+})
 # Unified AMD iGPUs below this Compute Unit count (e.g. 2-CU Radeon 610M / gfx1036) are
 # display-only GPUs that time out under compute workloads and are excluded like Intel's i915.
 MIN_AMD_UNIFIED_CU = 8
@@ -289,8 +304,41 @@ def gfx_name(version):
   return f"gfx{version // 10000}{(version // 100) % 100:x}{version % 100:x}"
 
 
-def amd_gpus(kfd_root="/sys/class/kfd/kfd/topology/nodes", drm_root="/sys/class/drm"):
+def _amd_drm_is_apu(render_node):
+  """Ask the amdgpu kernel driver via DRM_IOCTL_AMDGPU_INFO whether this render node is an APU.
+  Returns True/False on success, or None if the node can't be opened or queried."""
+  try:
+    fd = os.open(render_node, os.O_RDONLY | os.O_CLOEXEC)
+  except OSError:
+    return None
+  try:
+    buf = ctypes.create_string_buffer(AMDGPU_IDS_FLAGS_OFFSET + 8)
+    req = struct.pack("=QII16x", ctypes.addressof(buf), len(buf), AMDGPU_INFO_DEV_INFO)
+    fcntl.ioctl(fd, DRM_IOCTL_AMDGPU_INFO, req)
+    ids_flags = struct.unpack_from("=Q", buf.raw, AMDGPU_IDS_FLAGS_OFFSET)[0]
+    return bool(ids_flags & AMDGPU_IDS_FLAGS_FUSION)
+  except OSError:
+    return None
+  finally:
+    os.close(fd)
+
+
+def _amd_is_unified(device, render_node, props, gfx, vram):
+  if render_node and _read(os.path.join(device, "vendor")) in ("", "0x1002"):
+    fusion = _amd_drm_is_apu(render_node)
+    if fusion is not None:
+      return fusion
+  if int(props.get("cpu_cores_count", "0") or 0) > 0:
+    return True
+  if gfx in AMD_APU_GFX:
+    return True
+  return vram < 4 * 2**30
+
+
+def amd_gpus(kfd_root="/sys/class/kfd/kfd/topology/nodes", drm_root="/sys/class/drm", dev_dri=None):
   gpus = []
+  if dev_dri is None and drm_root == "/sys/class/drm":
+    dev_dri = "/dev/dri"
   try:
     nodes = sorted(os.listdir(kfd_root))
   except OSError:
@@ -305,13 +353,14 @@ def amd_gpus(kfd_root="/sys/class/kfd/kfd/topology/nodes", drm_root="/sys/class/
     device = os.path.join(drm_root, render, "device")
     vram = int(_read(os.path.join(device, "mem_info_vram_total"), "0") or 0)
     gtt = int(_read(os.path.join(device, "mem_info_gtt_total"), "0") or 0)
-    unified = vram < 4 * 2**30
+    gfx = gfx_name(version)
+    render_node = os.path.join(dev_dri, render) if dev_dri else None
+    unified = _amd_is_unified(device, render_node, props, gfx, vram)
     simd_count = int(props.get("simd_count", "0") or 0)
     simd_per_cu = int(props.get("simd_per_cu", "0") or 0)
     cus = simd_count // simd_per_cu if simd_count and simd_per_cu else 0
     if unified and 0 < cus < MIN_AMD_UNIFIED_CU:
       continue
-    gfx = gfx_name(version)
     gpus.append({
       "vendor": "amd",
       "family": GFX_FAMILIES.get(gfx, f"amd-{gfx}"),
@@ -455,19 +504,20 @@ def gpu_memory_label(profile, gpu):
 
 
 def gpu_memory_ceiling_gib(gpu, ram_gib):
-  """The most memory this GPU can be given to address: a unified AMD GPU's cap can rise to all of
-  RAM but the desktop's reserve, an Intel one's to the three quarters Mesa lets it address (xe sizes
-  its own share at all of RAM, so the kernel's page limit is all that holds it lower), any other GPU
-  has what it has."""
+  """The most memory this GPU can be given to address: a unified AMD GPU's cap can rise to its
+  BIOS UMA carve-out plus all of Linux-visible RAM but the desktop's reserve (since BIOS carves
+  UMA VRAM out before Linux computes MemTotal, so vram_gib and GTT are disjoint), an Intel one's
+  to the three quarters Mesa lets it address (xe sizes its own share at all of RAM, so the
+  kernel's page limit is all that holds it lower), any other GPU has what it has."""
   if gpu["vendor"] == "amd" and gpu.get("unified"):
-    return round(max(gpu["memory_gib"], ram_gib - RESERVE_GIB), 2)
+    return round(max(gpu["memory_gib"], gpu.get("vram_gib", 0) + max(0, ram_gib - RESERVE_GIB)), 2)
   if gpu["vendor"] == "intel":
     return round(max(gpu["memory_gib"], min(ram_gib * INTEL_MEMORY_SHARE, ram_gib - RESERVE_GIB)), 2)
   return gpu["memory_gib"]
 
 
 def gpu_pages_limit(ram_bytes):
-  return (ram_bytes - RESERVE_GIB * 2**30) // os.sysconf("SC_PAGE_SIZE")
+  return max(0, ram_bytes - RESERVE_GIB * 2**30) // os.sysconf("SC_PAGE_SIZE")
 
 
 def pending_pages_limit():
@@ -477,6 +527,8 @@ def pending_pages_limit():
 
 def gpu_memory_pending(variant, gpu):
   """Whether a raised cap waits for the next boot, and covers the variant once it applies."""
+  if not gpu.get("unified"):
+    return False
   pending = pending_pages_limit()
   current = int(_read(TTM_PAGES_LIMIT, "0") or 0)
   return pending > current and gib(pending * os.sysconf("SC_PAGE_SIZE")) + gpu.get("vram_gib", 0) >= variant["peak_gpu_gib"]
@@ -4091,7 +4143,7 @@ def add_clip_lengths(record, catalog, profile, pending=None):
     others = {other_id: held for other_id, held in holding.items() if other_id != rid}
     room = gpu["memory_gib"] - sum(peak_gpu for other_card, peak_gpu, _ in others.values() if other_card == card)
     if gpu.get("unified"):
-      room = min(room, profile["ram_gib"] - RESERVE_GIB - sum(peak_ram for _, _, peak_ram in others.values()))
+      room = min(room, profile["ram_gib"] + gpu.get("vram_gib", 0) - RESERVE_GIB - sum(peak_ram for _, _, peak_ram in others.values()))
     model["max_seconds"] = clip_seconds(recipe["video"], manifest["variant"]["peak_gpu_gib"], room)
 
 
